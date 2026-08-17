@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""berth — local port + database allocator for parallel agent sessions.
+
+One repo clone = one session = one lease. State is one JSON file per port
+under ~/.berth/leases/, created with O_CREAT|O_EXCL so concurrent claims
+cannot both win. No daemon, no broker. Stdlib only.
+
+Commands:
+  claim      from a repo root: allocate port + database, write .env
+  release    free the lease (keeps the database unless --drop)
+  ls         show all leases and whether anything is listening
+  reap       kill idle servers, drop leases for deleted clones
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import NoReturn
+
+DEFAULTS = {
+    "port_range": [8100, 8299],
+    "idle_hours": 2,
+    "database_url": "postgresql://localhost:5432/{db}",
+}
+
+
+def berth_home() -> Path:
+    return Path(os.environ.get("BERTH_HOME", str(Path.home() / ".berth")))
+
+
+def leases_dir() -> Path:
+    return berth_home() / "leases"
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULTS)
+    path = berth_home() / "config.json"
+    if path.exists():
+        try:
+            cfg.update(json.loads(path.read_text()))
+        except (json.JSONDecodeError, OSError) as exc:
+            die(f"could not read {path}: {exc}")
+    return cfg
+
+
+def die(message: str) -> NoReturn:
+    print(f"berth: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------- leases
+
+def repo_root(start: Path | None = None) -> Path:
+    """The unit of allocation: the git toplevel of cwd, else cwd itself."""
+    cwd = (start or Path.cwd()).resolve()
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True,
+        )
+        if out.returncode == 0:
+            return Path(out.stdout.strip()).resolve()
+    except FileNotFoundError:
+        pass
+    return cwd
+
+
+def db_name(root: Path) -> str:
+    base = re.sub(r"[^a-z0-9]+", "_", root.name.lower()).strip("_") or "repo"
+    slug = hashlib.sha256(str(root).encode()).hexdigest()[:6]
+    return f"{base}_{slug}"
+
+
+def lease_path(port: int) -> Path:
+    return leases_dir() / f"{port}.json"
+
+
+def read_lease(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def all_leases() -> list[dict]:
+    if not leases_dir().is_dir():
+        return []
+    leases = []
+    for path in sorted(leases_dir().glob("*.json")):
+        lease = read_lease(path)
+        if lease is not None:
+            leases.append(lease)
+    return leases
+
+
+def find_lease(root: Path) -> dict | None:
+    for lease in all_leases():
+        if lease.get("repo") == str(root):
+            return lease
+    return None
+
+
+def port_free(port: int) -> bool:
+    """True if nothing is bound on the port. Deliberately no SO_REUSEADDR:
+    the lease directory only knows about cooperating processes, so the bind
+    is the check against everything else on the machine."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def allocate(root: Path, cfg: dict) -> dict:
+    """Deterministic: hash the repo path into the range, probe upward.
+    The same clone re-claims the same port after a reboot."""
+    lo, hi = cfg["port_range"]
+    span = hi - lo + 1
+    start = int(hashlib.sha256(str(root).encode()).hexdigest(), 16) % span
+    leases_dir().mkdir(parents=True, exist_ok=True)
+    for i in range(span):
+        port = lo + (start + i) % span
+        path = lease_path(port)
+        if path.exists() or not port_free(port):
+            continue
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            continue  # lost the race to another claim; probe on
+        lease = {
+            "port": port,
+            "repo": str(root),
+            "db": db_name(root),
+            "claimed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        with os.fdopen(fd, "w") as f:
+            json.dump(lease, f, indent=2)
+            f.write("\n")
+        return lease
+    die(f"no free port in {lo}-{hi}; release stale leases or widen port_range")
+
+
+# ---------------------------------------------------------------- postgres
+
+def database_exists(db: str) -> bool:
+    out = subprocess.run(
+        ["psql", "-tAc",
+         f"select 1 from pg_database where datname = '{db}'", "postgres"],
+        capture_output=True, text=True,
+    )
+    if out.returncode != 0:
+        die(f"could not query postgres: {out.stderr.strip()}")
+    return out.stdout.strip() == "1"
+
+
+def ensure_database(db: str) -> bool:
+    """Create the database if missing. Returns True if it was created.
+    Plain createdb — the app decides how to populate it."""
+    if shutil.which("createdb") is None:
+        die("createdb not found on PATH; is Postgres installed?")
+    if database_exists(db):
+        return False
+    out = subprocess.run(["createdb", db], capture_output=True, text=True)
+    if out.returncode != 0:
+        die(f"createdb {db} failed: {out.stderr.strip()}")
+    return True
+
+
+def drop_database(db: str) -> None:
+    if not database_exists(db):
+        return
+    out = subprocess.run(["dropdb", db], capture_output=True, text=True)
+    if out.returncode != 0:
+        die(f"dropdb {db} failed: {out.stderr.strip()}")
+
+
+# ---------------------------------------------------------------- .env
+
+def merge_env(text: str, updates: dict[str, str]) -> str:
+    """Replace managed keys in place, keep everything else, append missing."""
+    pending = dict(updates)
+    lines = []
+    for line in text.splitlines():
+        key = line.split("=", 1)[0].strip()
+        if key in pending:
+            lines.append(f"{key}={pending.pop(key)}")
+        else:
+            lines.append(line)
+    lines.extend(f"{key}={value}" for key, value in pending.items())
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def write_env(root: Path, updates: dict[str, str]) -> Path:
+    env = root / ".env"
+    text = env.read_text() if env.exists() else ""
+    env.write_text(merge_env(text, updates))
+    return env
+
+
+# ---------------------------------------------------------------- processes
+
+def listener_pids(port: int) -> list[int]:
+    out = subprocess.run(
+        ["lsof", "-nP", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
+        capture_output=True, text=True,
+    )
+    return [int(pid) for pid in out.stdout.split()]
+
+
+def kill_listeners(port: int) -> list[int]:
+    pids = listener_pids(port)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    return pids
+
+
+def repo_active_since(root: Path, cutoff: float) -> bool:
+    """True if anything under the clone was modified after `cutoff`.
+    Short-circuits on the first fresh mtime, so active repos answer fast."""
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
+        for name in dirnames + filenames:
+            try:
+                if os.lstat(os.path.join(dirpath, name)).st_mtime >= cutoff:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_claim(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    root = repo_root()
+    lease = find_lease(root)
+    if lease is None:
+        lease = allocate(root, cfg)
+        verb = "claimed"
+    else:
+        verb = "already claimed"
+    created = ensure_database(lease["db"])
+    url = cfg["database_url"].format(db=lease["db"])
+    env = write_env(root, {"PORT": str(lease["port"]), "DATABASE_URL": url})
+    print(f"{verb} port {lease['port']} for {root}")
+    print(f"database {lease['db']} {'created' if created else 'exists'}")
+    print(f"wrote PORT and DATABASE_URL to {env}")
+
+
+def cmd_release(args: argparse.Namespace) -> None:
+    root = repo_root()
+    lease = find_lease(root)
+    if lease is None:
+        die(f"no lease for {root}")
+    killed = kill_listeners(lease["port"])
+    if killed:
+        print(f"stopped listener on {lease['port']} (pid {', '.join(map(str, killed))})")
+    if args.drop:
+        drop_database(lease["db"])
+        print(f"dropped database {lease['db']}")
+    else:
+        print(f"kept database {lease['db']} (use --drop to remove it)")
+    lease_path(lease["port"]).unlink(missing_ok=True)
+    print(f"released port {lease['port']}")
+
+
+def cmd_ls(args: argparse.Namespace) -> None:
+    leases = all_leases()
+    if not leases:
+        print("no leases")
+        return
+    for lease in leases:
+        repo = Path(lease["repo"])
+        pids = listener_pids(lease["port"])
+        state = f"listening (pid {', '.join(map(str, pids))})" if pids else "idle"
+        if not repo.exists():
+            state += ", clone deleted"
+        print(f"{lease['port']}  {lease['db']:<28}  {state:<28}  {lease['repo']}")
+
+
+def cmd_reap(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    cutoff = time.time() - cfg["idle_hours"] * 3600
+    reaped_any = False
+    for lease in all_leases():
+        port, repo = lease["port"], Path(lease["repo"])
+        if not repo.exists():
+            # deleting the clone is the natural end of a session
+            reaped_any = True
+            if args.dry_run:
+                print(f"would release {port} (clone deleted): {repo}")
+                continue
+            kill_listeners(port)
+            lease_path(port).unlink(missing_ok=True)
+            print(f"released {port} (clone deleted, database {lease['db']} kept): {repo}")
+            continue
+        pids = listener_pids(port)
+        if pids and not repo_active_since(repo, cutoff):
+            reaped_any = True
+            if args.dry_run:
+                print(f"would stop pid {', '.join(map(str, pids))} on {port} "
+                      f"(idle > {cfg['idle_hours']}h): {repo}")
+                continue
+            kill_listeners(port)
+            print(f"stopped pid {', '.join(map(str, pids))} on {port} "
+                  f"(idle > {cfg['idle_hours']}h, lease kept): {repo}")
+    if not reaped_any:
+        print("nothing to reap")
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="berth", description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("claim", help="allocate port + database for this repo, write .env")
+
+    release = sub.add_parser("release", help="free this repo's lease")
+    release.add_argument("--drop", action="store_true",
+                         help="also drop the database (unrecoverable)")
+
+    sub.add_parser("ls", help="list all leases")
+
+    reap = sub.add_parser("reap", help="stop idle servers, release deleted clones")
+    reap.add_argument("--dry-run", action="store_true", help="report without acting")
+
+    args = parser.parse_args(argv)
+    {"claim": cmd_claim, "release": cmd_release,
+     "ls": cmd_ls, "reap": cmd_reap}[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
